@@ -1,0 +1,121 @@
+--- a/Rapfi/command/selfplay.cpp
++++ b/Rapfi/command/selfplay.cpp
+@@ -305,6 +305,8 @@
+ struct SelfplayConfig
+ {
+     size_t                        numGames;
++    size_t                        pfPositions = 0;
++    std::string                   pfOutput;
+     size_t                        numThreads;
+     size_t                        hashSizeMb;
+     int                           boardSizeMin, boardSizeMax;
+@@ -552,6 +554,8 @@
+          "Output dataset type, one of [txt, bin, bin_lz4, binpack, binpack_lz4]",
+          cxxopts::value<std::string>()->default_value("binpack_lz4"))             //
+         ("n,number", "Number of games to play", cxxopts::value<size_t>())         //
++        ("pf-positions", "Exact maximum number of training positions", cxxopts::value<size_t>()) //
++        ("pf-output", "PentaFlux PF1 root-position output path", cxxopts::value<std::string>()) //
+         ("boardsize-min", "Minimal board size in [5,22]", cxxopts::value<int>())  //
+         ("boardsize-max", "Maximal board size in [5,22]", cxxopts::value<int>())  //
+         ("opening",
+@@ -696,7 +700,17 @@
+             }
+ 
+             cfg.numGames          = args["number"].as<size_t>();
++            if (args.count("pf-positions") != args.count("pf-output"))
++                throw std::invalid_argument("pf-positions and pf-output must be provided together");
++            if (args.count("pf-positions")) {
++                cfg.pfPositions = args["pf-positions"].as<size_t>();
++                cfg.pfOutput = args["pf-output"].as<std::string>();
++                if (!cfg.pfPositions || cfg.pfOutput.empty())
++                    throw std::invalid_argument("invalid PentaFlux position limit/output");
++            }
+             cfg.rule              = parseRule(args["rule"].as<std::string>());
++            if (cfg.pfPositions && cfg.rule != Rule::FREESTYLE)
++                throw std::invalid_argument("PF1 supports freestyle only");
+             if (!cfg.openings.empty())
+                 validateOpeningBook(cfg.openings, cfg.boardSizeMin, cfg.rule);
+             cfg.numThreads        = std::max<size_t>(args["thread"].as<size_t>(), 1);
+@@ -922,6 +936,12 @@
+ {
+     SelfplayConfig              cfg = parseSelfplayArguments(argc, argv);
+     std::unique_ptr<DataWriter> dataWriter;
++    std::ofstream pfStream;
++    size_t pfWritten = 0;
++    if (cfg.pfPositions) {
++        pfStream.open(cfg.pfOutput, std::ios::out | std::ios::trunc);
++        if (!pfStream) throw std::runtime_error("cannot open PF1 output");
++    }
+ #ifdef POLICY_TRAINING
+     std::unique_ptr<PolicyTraceSession> policyTraceSession;
+ #endif
+@@ -988,7 +1008,7 @@
+     size_t                             totalGamePly = 0;
+ 
+     Time startTime = now(), lastTime = startTime;
+-    for (size_t i = 0; i < cfg.numGames;) {
++    for (size_t i = 0; i < cfg.numGames && (!cfg.pfPositions || pfWritten < cfg.pfPositions);) {
+         // Honor a termination request between games, where no writer or search
+         // is running: flush the dataset file and exit. The staged policy trace
+         // is not published, as an interrupted run cannot be verified complete.
+@@ -1000,7 +1020,8 @@
+                 ERRORL("Terminated by signal " << signal << ", flushing dataset...");
+             Search::Engine.setNumThreads(0);
+             dataWriter.reset();
+-            std::exit(requested ? EXIT_SUCCESS : EXIT_FAILURE);
++            if (pfStream.is_open()) pfStream.close();
++            std::exit(requested && !cfg.pfPositions ? EXIT_SUCCESS : EXIT_FAILURE);
+         }
+ 
+         Board board(boardSizeDis(prng));
+@@ -1035,6 +1056,33 @@
+             );
+         if (dataWriter)
+             dataWriter->writeGame(gameEntry);
++        if (cfg.pfPositions) {
++            // PF1 records are root positions before each move. Scores are native Rapfi
++            // evaluations from the side to move. No adjudicated WDL is fabricated.
++            auto history = gameEntry.initPosition;
++            const int size = gameEntry.boardsize;
++            auto index = [size](Pos p) { return p.y() * size + p.x(); };
++            for (const auto &m : gameEntry.moveSequence) {
++                if (pfWritten >= cfg.pfPositions) break;
++                // Freestyle moves only (no pass coordinates).
++                if (m.move.x() < 0 || m.move.x() >= size || m.move.y() < 0 || m.move.y() >= size)
++                    throw std::runtime_error("PF1 cannot encode non-board move");
++                const auto *extra = extraPVs(m.payload);
++                if (m.eval == VALUE_NONE) { history.push_back(m.move); continue; }
++                size_t validExtra = 0;
++                if (extra) for (const auto &pv : *extra) if (pv.eval != VALUE_NONE) ++validExtra;
++                pfStream << "PF1 " << size << ' ' << history.size();
++                for (Pos p : history) pfStream << ' ' << index(p);
++                pfStream << ' ' << (1 + validExtra) << ' '
++                         << index(m.move) << ' ' << int(m.eval);
++                if (extra) for (const auto &pv : *extra) if (pv.eval != VALUE_NONE)
++                    pfStream << ' ' << index(pv.move) << ' ' << int(pv.eval);
++                pfStream << '\n';
++                history.push_back(m.move);
++                ++pfWritten;
++            }
++            if (!pfStream) throw std::runtime_error("PF1 write failed");
++        }
+ 
+         // Print out generation progress over time
+         i++;
+@@ -1067,8 +1115,14 @@
+ #endif
+ 
+     dataWriter.reset();
+-
+-    MESSAGEL("Completed playing " << cfg.numGames << " games.");
++    if (cfg.pfPositions) {
++        pfStream.close();
++        if (!pfStream || pfWritten != cfg.pfPositions)
++            throw std::runtime_error("PF1 output incomplete");
++        MESSAGEL("PF1 completed: " << pfWritten << " positions.");
++    } else {
++        MESSAGEL("Completed playing " << cfg.numGames << " games.");
++    }
+ }
+ catch (const std::exception &e) {
+ #ifdef POLICY_TRAINING

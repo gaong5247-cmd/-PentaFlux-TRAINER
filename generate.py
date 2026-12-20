@@ -1,0 +1,122 @@
+"""Restartable multi-process PF1 generation. One Rapfi search thread per worker."""
+import argparse
+import concurrent.futures as cf
+import hashlib
+import json
+import os
+from pathlib import Path
+import subprocess
+import time
+
+
+def require(condition):
+    if not condition:
+        raise ValueError('invalid field')
+
+
+def validate(path, expected=None, size_expected=None):
+    count = 0
+    with open(path, 'rt', encoding='ascii') as f:
+        for count, line in enumerate(f, 1):
+            t = line.split()
+            try:
+                require(t[0] == 'PF1')
+                size, ply = map(int, t[1:3]); require(size in (15,19))
+                require(size_expected is None or size == size_expected)
+                require(0 <= ply < size*size)
+                h = list(map(int, t[3:3+ply])); require(len(h) == ply)
+                require(len(set(h)) == ply and all(0 <= m < size*size for m in h))
+                n = int(t[3+ply]); require(n >= 1 and len(t) == 4+ply+2*n)
+                moves = list(map(int,t[4+ply::2])); scores = list(map(int,t[5+ply::2]))
+                require(len(set(moves)) == n and all(0 <= m < size*size and m not in h for m in moves))
+                require(all(-32768 <= v <= 32767 and v != -30002 for v in scores))
+            except (AssertionError, IndexError, ValueError) as e:
+                raise ValueError(f'{path}:{count}: invalid PF1 row') from e
+    if expected is not None and count != expected:
+        raise ValueError(f'{path}: expected {expected}, got {count}')
+    return count
+
+
+def digest(path):
+    h = hashlib.sha256()
+    with open(path,'rb') as f:
+        for b in iter(lambda:f.read(1<<20), b''): h.update(b)
+    return h.hexdigest()
+
+
+def work(a, index, count):
+    final = a.out / f'shard-{index:06}.pf1'
+    if final.exists():
+        validate(final, count, a.size)
+        return count, True
+    tmp = final.with_suffix('.partial')
+    tmp.unlink(missing_ok=True)
+    # Distinct deterministic seeds for independent chunks, including on resume.
+    seed = (a.seed + index * 0x9E3779B97F4A7C15) & ((1<<64)-1)
+    cmd = [str(a.rapfi), 'selfplay', '--number', str(count), '--pf-positions', str(count),
+           '--pf-output', str(tmp), '--thread','1','--hashsize',str(a.hash_mb),
+           '--boardsize',str(a.size),'--rule','freestyle','--multipv',str(a.multipv),
+           '--budget-unit','nodes','--budget-distribution','fixed','--budget-value',str(a.nodes),
+           '--seed',str(seed),'--no-search-message','--report-interval','10000']
+    if a.config: cmd += ['--config',str(a.config)]
+    log = final.with_suffix('.log')
+    with open(log,'wb') as f:
+        result = subprocess.run(cmd, cwd=a.rapfi.parent, stdout=f, stderr=subprocess.STDOUT)
+    if result.returncode != 0:
+        raise RuntimeError(f'worker {index} exited {result.returncode}; see {log}')
+    validate(tmp, count, a.size)
+    os.replace(tmp, final)
+    return count, False
+
+
+def main():
+    p=argparse.ArgumentParser(description=__doc__)
+    p.add_argument('--rapfi',required=True,type=Path)
+    p.add_argument('--config',type=Path)
+    p.add_argument('--out',required=True,type=Path)
+    p.add_argument('--positions',type=int,default=100000)
+    p.add_argument('--workers',type=int,default=max(1,os.cpu_count() or 1))
+    p.add_argument('--nodes',type=int,default=2000)
+    p.add_argument('--multipv',type=int,default=4)
+    p.add_argument('--hash-mb',type=int,default=32)
+    p.add_argument('--chunk',type=int,default=2048)
+    p.add_argument('--size',type=int,choices=(15,19),default=15)
+    p.add_argument('--seed',type=int,default=42)
+    a=p.parse_args()
+    for k in ('positions','workers','nodes','multipv','hash_mb','chunk'):
+        if getattr(a,k)<1: p.error(k+' must be positive')
+    if a.multipv>16: p.error('multipv must be at most 16')
+    a.rapfi=a.rapfi.resolve(); a.out=a.out.resolve()
+    if not a.rapfi.is_file(): p.error('Rapfi binary not found')
+    if a.config:
+        a.config=a.config.resolve()
+        if not a.config.is_file(): p.error('config not found')
+    a.out.mkdir(parents=True,exist_ok=True)
+    cfg={k:getattr(a,k) for k in ('positions','nodes','multipv','hash_mb','chunk','size','seed')}
+    cfg['teacher_sha256']=digest(a.rapfi)
+    cfg['config_sha256']=digest(a.config) if a.config else None
+    manifest=a.out/'manifest.json'
+    if manifest.exists():
+        if json.loads(manifest.read_text())!=cfg: p.error('run parameters differ from manifest; use a new --out')
+    else:
+        if list(a.out.glob('shard-*.pf1')): p.error('existing shards without manifest')
+        manifest.write_text(json.dumps(cfg,indent=2)+'\n')
+    jobs=[(i,min(a.chunk,a.positions-start)) for i,start in enumerate(range(0,a.positions,a.chunk))]
+    done=0; new=0; started=time.monotonic(); pending=iter(jobs)
+    with cf.ThreadPoolExecutor(max_workers=a.workers) as pool:
+        active={}
+        def next_job():
+            job=next(pending,None)
+            if job: active[pool.submit(work,a,*job)]=job
+        for _ in range(min(a.workers,len(jobs))): next_job()
+        while active:
+            finished,_=cf.wait(active,return_when=cf.FIRST_COMPLETED)
+            for f in finished:
+                active.pop(f); n,resumed=f.result(); done+=n
+                if not resumed: new+=n
+                elapsed=max(time.monotonic()-started,0.001)
+                print(f'PF1 {done:,}/{a.positions:,} positions | {new/elapsed:,.1f} new pos/s | active {len(active)}',flush=True)
+                next_job()
+    print(f'Completed {done:,} validated positions in {a.out}')
+
+if __name__=='__main__': main()

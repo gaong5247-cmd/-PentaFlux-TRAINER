@@ -1,0 +1,6 @@
+/vendor/
+/runs/
+__pycache__/
+*.partial
+*.pf1
+*.log
