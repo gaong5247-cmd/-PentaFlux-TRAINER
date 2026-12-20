@@ -11,13 +11,27 @@ URL = 'https://github.com/dotb1ue/rapfi.git'
 def run(*cmd, cwd=None):
     subprocess.run([str(x) for x in cmd], cwd=cwd, check=True)
 
+def isa_flags(profile):
+    """Do not let CMake detection enable a higher ISA in a portable build."""
+    if profile == 'native':
+        return []
+    enabled = {'scalar': set(), 'sse41': {'SSE'}, 'avx2': {'SSE', 'AVX2'}}[profile]
+    return ['-DUSE_'+x+'='+('ON' if x in enabled else 'OFF')
+            for x in ('SSE','AVX2','AVX512','VNNI','BMI2','NEON','NEON_DOTPROD','WASM_SIMD','WASM_SIMD_RELAXED')]
+
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument('--src', type=pathlib.Path, default=HERE/'vendor'/'rapfi')
     p.add_argument('--jobs', type=int, default=4)
-    p.add_argument('--scalar', action='store_true', help='Disable optional x86 SIMD for older CPUs')
+    p.add_argument('--isa', choices=('scalar','sse41','avx2','native'), default=None,
+                   help='CPU profile; default scalar, avx2 requires AVX2+FMA, native is opt-in')
+    p.add_argument('--scalar', action='store_true', help='Alias for --isa scalar')
     p.add_argument('--generator', default=None)
     a = p.parse_args()
+    if a.scalar and a.isa not in (None, 'scalar'):
+        p.error('--scalar conflicts with --isa')
+    profile = a.isa or 'scalar'
     src = a.src.resolve()
     if not (src/'.git').exists():
         src.parent.mkdir(parents=True, exist_ok=True)
@@ -31,10 +45,11 @@ def main():
         run('git','apply','--check',patch,cwd=src)
         run('git','apply',patch,cwd=src)
     run('git','submodule','update','--init','--recursive','Networks',cwd=src)
-    build = src/'build-pf1'
+    build = src/('build-pf1-'+profile)
+    print('CPU profile:', profile, '| build directory:', build, flush=True)
     cmd = ['cmake','-S',src/'Rapfi','-B',build,'-DCMAKE_BUILD_TYPE=Release','-DNO_COMMAND_MODULES=OFF']
     if a.generator: cmd += ['-G',a.generator]
-    if a.scalar: cmd += ['-DUSE_'+x+'=OFF' for x in ('SSE','AVX2','AVX512','VNNI','BMI2')]
+    cmd += isa_flags(profile)
     run(*cmd)
     run('cmake','--build',build,'--config','Release','--parallel',max(1,a.jobs))
     candidates = [p for p in build.rglob('pbrain-rapfi*') if p.is_file() and p.name in ('pbrain-rapfi','pbrain-rapfi.exe')]

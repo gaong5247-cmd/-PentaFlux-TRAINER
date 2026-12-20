@@ -44,14 +44,18 @@ def digest(path):
     return h.hexdigest()
 
 
-def work(a, index, count):
-    final = a.out / f'shard-{index:06}.pf1'
-    if final.exists():
-        validate(final, count, a.size)
-        return count, True
-    tmp = final.with_suffix('.partial')
+def describe_exit(code):
+    status = code & 0xffffffff
+    if status == 0xc000001d or (os.name != 'nt' and code == -4):
+        return (f'{code} (0x{status:08X}, illegal CPU instruction / SIGILL). '
+                'Rebuild with prepare_rapfi.py --isa scalar, then use that new executable and a new --out directory.')
+    if status == 0xc0000005:
+        return f'{code} (0x{status:08X}, Windows access violation)'
+    return str(code)
+
+
+def run_teacher(a, index, count, tmp, log):
     tmp.unlink(missing_ok=True)
-    # Distinct deterministic seeds for independent chunks, including on resume.
     seed = (a.seed + index * 0x9E3779B97F4A7C15) & ((1<<64)-1)
     cmd = [str(a.rapfi), 'selfplay', '--number', str(count), '--pf-positions', str(count),
            '--pf-output', str(tmp), '--thread','1','--hashsize',str(a.hash_mb),
@@ -59,12 +63,35 @@ def work(a, index, count):
            '--budget-unit','nodes','--budget-distribution','fixed','--budget-value',str(a.nodes),
            '--seed',str(seed),'--no-search-message','--report-interval','10000']
     if a.config: cmd += ['--config',str(a.config)]
-    log = final.with_suffix('.log')
     with open(log,'wb') as f:
         result = subprocess.run(cmd, cwd=a.rapfi.parent, stdout=f, stderr=subprocess.STDOUT)
     if result.returncode != 0:
-        raise RuntimeError(f'worker {index} exited {result.returncode}; see {log}')
-    validate(tmp, count, a.size)
+        with open(log,'rb') as f:
+            f.seek(0, os.SEEK_END); f.seek(max(0,f.tell()-4096))
+            tail=f.read().decode('utf-8', errors='replace').strip()
+        raise RuntimeError(f'worker {index} exited {describe_exit(result.returncode)}\nLog: {log}\n{tail}')
+    try:
+        validate(tmp, count, a.size)
+    except (OSError, ValueError) as e:
+        raise RuntimeError(f'invalid teacher output: {e}; see {log}') from e
+
+
+def preflight(a):
+    tmp = a.out/'preflight.partial'
+    log = a.out/'preflight.log'
+    print('Preflight: testing one actual Rapfi search stream before launching CPU workers...', flush=True)
+    run_teacher(a, -1, 1, tmp, log)
+    tmp.unlink(missing_ok=True)
+    print('Preflight PASS', flush=True)
+
+
+def work(a, index, count):
+    final = a.out / f'shard-{index:06}.pf1'
+    if final.exists():
+        validate(final, count, a.size)
+        return count, True
+    tmp = final.with_suffix('.partial')
+    run_teacher(a, index, count, tmp, final.with_suffix('.log'))
     os.replace(tmp, final)
     return count, False
 
@@ -82,6 +109,7 @@ def main():
     p.add_argument('--chunk',type=int,default=2048)
     p.add_argument('--size',type=int,choices=(15,19),default=15)
     p.add_argument('--seed',type=int,default=42)
+    p.add_argument('--no-preflight',action='store_true',help='Skip the single-worker compatibility probe')
     a=p.parse_args()
     for k in ('positions','workers','nodes','multipv','hash_mb','chunk'):
         if getattr(a,k)<1: p.error(k+' must be positive')
@@ -102,6 +130,11 @@ def main():
     else:
         if list(a.out.glob('shard-*.pf1')): p.error('existing shards without manifest')
         manifest.write_text(json.dumps(cfg,indent=2)+'\n')
+    if not a.no_preflight and not all((a.out/f'shard-{i:06}.pf1').exists() for i in range((a.positions+a.chunk-1)//a.chunk)):
+        try:
+            preflight(a)
+        except RuntimeError as e:
+            p.exit(1, f'Preflight FAILED: {e}\n')
     jobs=[(i,min(a.chunk,a.positions-start)) for i,start in enumerate(range(0,a.positions,a.chunk))]
     done=0; new=0; started=time.monotonic(); pending=iter(jobs)
     with cf.ThreadPoolExecutor(max_workers=a.workers) as pool:
@@ -120,4 +153,8 @@ def main():
                 next_job()
     print(f'Completed {done:,} validated positions in {a.out}')
 
-if __name__=='__main__': main()
+if __name__=='__main__':
+    try:
+        main()
+    except RuntimeError as e:
+        raise SystemExit(str(e)) from None

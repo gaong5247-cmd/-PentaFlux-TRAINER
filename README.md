@@ -7,28 +7,28 @@ CPU-only teacher-data generation for [PentaFlux](https://github.com/gaong5247-cm
 Prerequisites: Git, Python 3.10+, CMake, Visual Studio C++ build tools (or another C++17 compiler). Run from this checkout in PowerShell or Developer Command Prompt:
 
 ```powershell
-python prepare_rapfi.py --jobs 6
+python prepare_rapfi.py --isa scalar --jobs 6
 ```
 
-The script checks out upstream Rapfi at `1387d11312190ec66665d361ff07a7c70221b78a`, applies `patches/rapfi-pf1.patch`, updates the pinned Networks submodule, builds it, and stages the preset config plus classical/NNUE evaluation weight files next to the executable. Existing differing runtime files are not overwritten. The script prints the actual executable path (typically `vendor/rapfi/build-pf1/Release/pbrain-rapfi.exe` with MSVC). Use `--scalar` for older x86 CPUs if needed. Linux users may use the same Python commands, with the actual non-`.exe` binary path.
+The script checks out upstream Rapfi at `1387d11312190ec66665d361ff07a7c70221b78a`, applies `patches/rapfi-pf1.patch`, updates the pinned Networks submodule, builds it, and stages the preset config plus classical/NNUE evaluation weight files next to the executable. Existing differing runtime files are not overwritten. The script prints the actual executable path (typically `vendor/rapfi/build-pf1-scalar/Release/pbrain-rapfi.exe` with MSVC). The default CPU profile is now `scalar` (optional SIMD disabled). `--isa sse41` uses SSE4.1, `--isa avx2` uses AVX2+FMA with AVX-512/BMI2/VNNI disabled, and `--isa native` explicitly opts into CMake native detection. Each profile builds in its own directory `build-pf1-<isa>` to avoid stale ISA cache settings; `--scalar` is an alias. Linux users may use the same Python commands, with the actual non-`.exe` binary path.
 
 First smoke-test real generation:
 
 ```powershell
-.\generate.bat --rapfi "vendor\rapfi\build-pf1\Release\pbrain-rapfi.exe" --out runs/smoke --positions 64 --workers 2 --nodes 2000 --multipv 4 --chunk 32
+.\generate.bat --rapfi "vendor\rapfi\build-pf1-scalar\Release\pbrain-rapfi.exe" --out runs/smoke --positions 64 --workers 2 --nodes 2000 --multipv 4 --chunk 32
 ```
 
 Then a full run:
 
 ```powershell
-.\generate.bat --rapfi "vendor\rapfi\build-pf1\Release\pbrain-rapfi.exe" --out runs/teacher001 --positions 100000 --workers 6 --nodes 2000 --multipv 4 --hash-mb 32 --chunk 2048
+.\generate.bat --rapfi "vendor\rapfi\build-pf1-scalar\Release\pbrain-rapfi.exe" --out runs/teacher001 --positions 100000 --workers 6 --nodes 2000 --multipv 4 --hash-mb 32 --chunk 2048
 ```
 
 Omit `--workers` to use Python's detected logical CPU count. Start with fewer workers if memory pressure from separate neural evaluator instances is high; the hash size is per worker, **not** the total memory. `--config PATH` optionally specifies a Rapfi config. Use a new output directory if model/weights or settings change. Do not run two launchers simultaneously against the same output directory.
 
 ## What changed in Rapfi
 
-`selfplay --pf-positions N --pf-output FILE` exports root samples directly in the native C++ `playOneGame` result path, with a strict position count instead of a fixed number of games. Each worker uses one search thread, a private hash, deterministic per-shard seed, fixed node budget and multiple candidate evaluations. Worker processes are independent so the teacher's global search engine is not shared. Each process generates as many **teacher-vs-teacher** games as required; no PentaFlux self-play is involved here. A position cap may cut the final game's export, so we intentionally do not label an incomplete game as a draw. Opening balancing and search overhead mean nodes/s is not directly comparable to positions/s.
+`selfplay --pf-positions N --pf-output FILE` exports root samples directly in the native C++ `playOneGame` result path, with a strict position count instead of a fixed number of games. Each worker uses one search thread, a private hash, deterministic per-shard seed, fixed node budget and multiple candidate evaluations. Worker processes are independent so the teacher's global search engine is not shared. The launcher first runs a single-worker one-position preflight with the requested search settings and stores `preflight.log`. It does not start the full batch if that fails. Use `--no-preflight` only for an already-verified teacher. Each process generates as many **teacher-vs-teacher** games as required; no PentaFlux self-play is involved here. A position cap may cut the final game's export, so we intentionally do not label an incomplete game as a draw. Opening balancing and search overhead mean nodes/s is not directly comparable to positions/s.
 
 `generate.py` validates each temporary shard, then atomically renames it. Restart with identical arguments to reuse finished shards. Partial shards restart from scratch. Per-shard logs are retained. Manifest checks the binary, explicit config, sibling TOML/BIN/LZ4 assets and search settings. External weight paths in a custom config are not fingerprinted; keep those unchanged within a run. Changing worker count is safe. `--chunk` controls the restart granularity. Only 15x15/19x19 freestyle is supported.
 
@@ -50,3 +50,15 @@ Moves are zero-based `y*size+x`, alternating black then white. Candidate 0 is th
 ## Upstream / licensing
 
 Rapfi is copyright its contributors and distributed under GPL-3.0; see the original [Copying.txt](https://github.com/dotb1ue/rapfi/blob/1387d11312190ec66665d361ff07a7c70221b78a/Copying.txt). The patch is distributed under GPL-3.0-or-later, preserves upstream notices, and is applied to a user-fetched pinned source checkout. If distributing a modified teacher binary, provide its corresponding modified source and comply with upstream license/weight terms. Do not redistribute weight files without checking their license.
+
+## Windows illegal-instruction troubleshooting
+
+If the original executable exited with `3221225501` / `0xC000001D`, Windows reported an illegal instruction. This often means the compiled ISA is incompatible with the executing CPU, but the precise cause needs the engine log. First test the conservative build:
+
+```powershell
+git pull
+python prepare_rapfi.py --isa scalar --jobs 6
+.\generate.bat --rapfi "vendor\rapfi\build-pf1-scalar\Release\pbrain-rapfi.exe" --out runs/scalar-smoke --positions 32 --workers 1 --nodes 2000 --multipv 4 --chunk 32
+```
+
+If that works, try `--isa avx2` only on a CPU with both AVX2 and FMA and repeat the smoke test using the `build-pf1-avx2` binary and a new output directory. Keep previously generated shards: the manifest intentionally prevents resuming with a different teacher binary. If scalar fails, retain `preflight.log` and the original shard log, and inspect the Windows crash information rather than assuming AVX is the only cause.

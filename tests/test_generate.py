@@ -6,7 +6,8 @@ import unittest
 from unittest.mock import patch
 from types import SimpleNamespace
 sys.path.insert(0,str(pathlib.Path(__file__).resolve().parents[1]))
-from generate import validate,work
+from generate import validate,work,preflight,describe_exit
+from prepare_rapfi import isa_flags
 
 class TestPF1(unittest.TestCase):
     def test_validation(self):
@@ -27,4 +28,20 @@ class TestPF1(unittest.TestCase):
             with patch('generate.subprocess.run',return_value=subprocess.CompletedProcess([],1)):
                 with self.assertRaises(RuntimeError):work(a,1,3)
                 self.assertFalse((d/'shard-000001.pf1').exists())
+    def test_isa_flags(self):
+        self.assertIn('-DUSE_AVX512=OFF',isa_flags('avx2'))
+        self.assertIn('-DUSE_VNNI=OFF',isa_flags('avx2'))
+        self.assertIn('-DUSE_AVX2=ON',isa_flags('avx2'))
+        self.assertTrue(all(x.endswith('=OFF') for x in isa_flags('scalar')))
+        self.assertEqual(isa_flags('native'),[])
+    def test_preflight_illegal_instruction(self):
+        self.assertIn('0xC000001D'.lower(),describe_exit(3221225501).lower())
+        self.assertIn('--isa scalar',describe_exit(-1073741795))
+        with tempfile.TemporaryDirectory() as d:
+            d=pathlib.Path(d)
+            a=SimpleNamespace(out=d,rapfi=d/'rapfi',config=None,seed=42,size=15,hash_mb=32,multipv=4,nodes=2000)
+            with patch('generate.subprocess.run',return_value=subprocess.CompletedProcess([],3221225501)):
+                with self.assertRaisesRegex(RuntimeError,'illegal CPU instruction'):preflight(a)
+            self.assertTrue((d/'preflight.log').is_file())
+            self.assertFalse(list(d.glob('shard-*.pf1')))
 if __name__=='__main__':unittest.main()
