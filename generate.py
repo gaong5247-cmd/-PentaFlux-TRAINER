@@ -61,7 +61,9 @@ def run_teacher(a, index, count, tmp, log):
            '--pf-output', str(tmp), '--thread','1','--hashsize',str(a.hash_mb),
            '--boardsize',str(a.size),'--rule','freestyle','--multipv',str(a.multipv),
            '--budget-unit','nodes','--budget-distribution','fixed','--budget-value',str(a.nodes),
-           '--seed',str(seed),'--no-search-message','--report-interval','10000']
+           '--seed',str(seed),'--no-search-message','--report-interval','10000',
+           '--min-move',str(a.opening_min),'--max-move',str(a.opening_max),
+           '--balance1-node',str(a.opening_balance1),'--balance2-node',str(a.opening_balance2)]
     if a.config: cmd += ['--config',str(a.config)]
     with open(log,'wb') as f:
         result = subprocess.run(cmd, cwd=a.rapfi.parent, stdout=f, stderr=subprocess.STDOUT)
@@ -109,18 +111,26 @@ def main():
     p.add_argument('--chunk',type=int,default=2048)
     p.add_argument('--size',type=int,choices=(15,19),default=15)
     p.add_argument('--seed',type=int,default=42)
+    p.add_argument('--opening-min',type=int,default=2)
+    p.add_argument('--opening-max',type=int,default=10)
+    p.add_argument('--opening-balance1',type=int,default=0,help='Opening balancing node budget; upstream default is 1,000,000')
+    p.add_argument('--opening-balance2',type=int,default=0,help='Second opening balancing budget; upstream default is 2,500,000')
+    p.add_argument('--progress-interval',type=float,default=5.0)
     p.add_argument('--no-preflight',action='store_true',help='Skip the single-worker compatibility probe')
     a=p.parse_args()
     for k in ('positions','workers','nodes','multipv','hash_mb','chunk'):
         if getattr(a,k)<1: p.error(k+' must be positive')
     if a.multipv>16: p.error('multipv must be at most 16')
+    if not 1<=a.opening_min<=a.opening_max<=20: p.error('invalid opening ply range')
+    if min(a.opening_balance1,a.opening_balance2)<0: p.error('opening balancing budgets must be nonnegative')
+    if not 0<a.progress_interval<=300: p.error('invalid progress interval')
     a.rapfi=a.rapfi.resolve(); a.out=a.out.resolve()
     if not a.rapfi.is_file(): p.error('Rapfi binary not found')
     if a.config:
         a.config=a.config.resolve()
         if not a.config.is_file(): p.error('config not found')
     a.out.mkdir(parents=True,exist_ok=True)
-    cfg={k:getattr(a,k) for k in ('positions','nodes','multipv','hash_mb','chunk','size','seed')}
+    cfg={k:getattr(a,k) for k in ('positions','nodes','multipv','hash_mb','chunk','size','seed','opening_min','opening_max','opening_balance1','opening_balance2')}
     cfg['teacher_sha256']=digest(a.rapfi)
     cfg['config_sha256']=digest(a.config) if a.config else None
     cfg['runtime_assets']={x.name:digest(x) for x in sorted(a.rapfi.parent.iterdir()) if x.is_file() and (x.suffix in ('.toml','.bin','.lz4'))}
@@ -144,7 +154,19 @@ def main():
             if job: active[pool.submit(work,a,*job)]=job
         for _ in range(min(a.workers,len(jobs))): next_job()
         while active:
-            finished,_=cf.wait(active,return_when=cf.FIRST_COMPLETED)
+            finished,_=cf.wait(active,timeout=a.progress_interval,return_when=cf.FIRST_COMPLETED)
+            if not finished:
+                provisional=0
+                for i,n in active.values():
+                    partial=a.out/f'shard-{i:06}.partial'
+                    try:
+                        with open(partial,'rb') as f:
+                            provisional+=min(n,sum(block.count(b'\n') for block in iter(lambda:f.read(1<<20),b'')))
+                    except OSError:
+                        pass  # Worker startup, shard rename, or transient Windows file lock.
+                elapsed=max(time.monotonic()-started,0.001)
+                print(f'PF1 {done:,}/{a.positions:,} validated | ~{provisional:,} in flight | {(new+provisional)/elapsed:,.1f} provisional pos/s | {len(active)} active',flush=True)
+                continue
             for f in finished:
                 active.pop(f); n,resumed=f.result(); done+=n
                 if not resumed: new+=n

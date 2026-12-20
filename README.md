@@ -66,3 +66,14 @@ If that works, try `--isa avx2` only on a CPU with both AVX2 and FMA and repeat 
 ## Mix10 scalar compilation compatibility
 
 Upstream `mix10nnue.cpp` contains a static assertion that prevents compiling with all optional SIMD disabled. `rapfi-scalar-mix10.patch` replaces the rejected branch with a portable C++ activation implementation preserving the existing int16 saturation, shift, int8 saturation and optional ReLU semantics. The SIMD branches are unchanged. The patch also allows an existing scalar build to be retried with `python prepare_rapfi.py --isa scalar --jobs 6` without deleting the vendor checkout. For a typical x86-64 CPU with SSE4.1 support, `python prepare_rapfi.py --isa sse41 --jobs 6` is the recommended compatibility build; its binary is in `build-pf1-sse41/Release`. The Windows build and real teacher smoke test remain necessary.
+
+## Fast opening generation (no rebuilt teacher required)
+
+The launcher now explicitly sets `--balance1-node 0 --balance2-node 0` by default. Upstream Rapfi otherwise spends up to 1,000,000 opening balance1 nodes and 2,500,000 opening balance2 nodes per attempt, separate from the per-position `--nodes` budget, with possible repeated attempts. This is especially expensive in scalar builds and small smoke tests. Fast openings are random and diverse, not necessarily balanced; teacher scores still come from Rapfi searches. Use `--opening-balance1 N --opening-balance2 N` to opt back into limited balancing, and `--opening-min/--opening-max` to control the length. The manifest records these settings, so use a fresh output directory with this version.
+
+```powershell
+git pull
+.\generate.bat --rapfi "vendor\rapfi\build-pf1-scalar\Release\pbrain-rapfi.exe" --out runs/fast-smoke --positions 192 --workers 6 --nodes 512 --multipv 2 --chunk 32
+```
+
+Progress is printed every five seconds even if no shard finishes. In-flight lines are provisional, not validated, and might be buffered in the native writer until a game completes; only atomically published `.pf1` shards count as complete. Lower `--nodes` or `--multipv` increases throughput at the cost of teacher label quality. Benchmark using the same settings when comparing ISA profiles.

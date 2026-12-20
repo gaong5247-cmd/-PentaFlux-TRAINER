@@ -20,8 +20,10 @@ class TestPF1(unittest.TestCase):
     def test_worker_resume_and_failure(self):
         with tempfile.TemporaryDirectory() as d:
             d=pathlib.Path(d)
-            a=SimpleNamespace(out=d,rapfi=d/'rapfi',config=None,seed=42,size=15,hash_mb=32,multipv=4,nodes=2000)
+            a=SimpleNamespace(out=d,rapfi=d/'rapfi',config=None,seed=42,size=15,hash_mb=32,multipv=4,nodes=2000,opening_min=2,opening_max=10,opening_balance1=0,opening_balance2=0)
             def fake(cmd,**kwargs):
+                self.assertEqual(cmd[cmd.index('--balance1-node')+1],'0')
+                self.assertEqual(cmd[cmd.index('--balance2-node')+1],'0')
                 file=pathlib.Path(cmd[cmd.index('--pf-output')+1]);size=int(cmd[cmd.index('--pf-positions')+1]);file.write_text('PF1 15 0 1 112 100\n'*size);return subprocess.CompletedProcess(cmd,0)
             with patch('generate.subprocess.run',side_effect=fake) as p:
                 self.assertEqual(work(a,0,3),(3,False));self.assertEqual(work(a,0,3),(3,True));self.assertEqual(p.call_count,1)
@@ -39,7 +41,7 @@ class TestPF1(unittest.TestCase):
         self.assertIn('--isa scalar',describe_exit(-1073741795))
         with tempfile.TemporaryDirectory() as d:
             d=pathlib.Path(d)
-            a=SimpleNamespace(out=d,rapfi=d/'rapfi',config=None,seed=42,size=15,hash_mb=32,multipv=4,nodes=2000)
+            a=SimpleNamespace(out=d,rapfi=d/'rapfi',config=None,seed=42,size=15,hash_mb=32,multipv=4,nodes=2000,opening_min=2,opening_max=10,opening_balance1=0,opening_balance2=0)
             with patch('generate.subprocess.run',return_value=subprocess.CompletedProcess([],3221225501)):
                 with self.assertRaisesRegex(RuntimeError,'illegal CPU instruction'):preflight(a)
             self.assertTrue((d/'preflight.log').is_file())
