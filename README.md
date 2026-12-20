@@ -10,7 +10,7 @@ Prerequisites: Git, Python 3.10+, CMake, Visual Studio C++ build tools (or anoth
 python prepare_rapfi.py --isa scalar --jobs 6
 ```
 
-The script checks out upstream Rapfi at `1387d11312190ec66665d361ff07a7c70221b78a`, applies `patches/rapfi-pf1.patch`, updates the pinned Networks submodule, builds it, and stages the preset config plus classical/NNUE evaluation weight files next to the executable. Existing differing runtime files are not overwritten. The script prints the actual executable path (typically `vendor/rapfi/build-pf1-scalar/Release/pbrain-rapfi.exe` with MSVC). The default CPU profile is now `scalar` (optional SIMD disabled). `--isa sse41` uses SSE4.1, `--isa avx2` uses AVX2+FMA with AVX-512/BMI2/VNNI disabled, and `--isa native` explicitly opts into CMake native detection. Each profile builds in its own directory `build-pf1-<isa>` to avoid stale ISA cache settings; `--scalar` is an alias. Linux users may use the same Python commands, with the actual non-`.exe` binary path.
+The script checks out upstream Rapfi at `1387d11312190ec66665d361ff07a7c70221b78a`, applies `patches/rapfi-pf1.patch`, updates the pinned Networks submodule, builds it, and stages the preset config plus classical/NNUE evaluation weight files next to the executable. Existing differing runtime files are not overwritten. The script prints the actual executable path (typically `vendor/rapfi/build-pf1-scalar/Release/pbrain-rapfi.exe` with MSVC). The default CPU profile is now `sse41` (SSE4.1, no AVX). `--isa scalar` disables optional SIMD and applies the portable Mix10 activation fallback, `--isa avx2` uses AVX2+FMA with AVX-512/BMI2/VNNI disabled, and `--isa native` explicitly opts into CMake native detection. Each profile builds in its own directory `build-pf1-<isa>` to avoid stale ISA cache settings; `--scalar` is an alias. Linux users may use the same Python commands, with the actual non-`.exe` binary path.
 
 First smoke-test real generation:
 
@@ -62,3 +62,7 @@ python prepare_rapfi.py --isa scalar --jobs 6
 ```
 
 If that works, try `--isa avx2` only on a CPU with both AVX2 and FMA and repeat the smoke test using the `build-pf1-avx2` binary and a new output directory. Keep previously generated shards: the manifest intentionally prevents resuming with a different teacher binary. If scalar fails, retain `preflight.log` and the original shard log, and inspect the Windows crash information rather than assuming AVX is the only cause.
+
+## Mix10 scalar compilation compatibility
+
+Upstream `mix10nnue.cpp` contains a static assertion that prevents compiling with all optional SIMD disabled. `rapfi-scalar-mix10.patch` replaces the rejected branch with a portable C++ activation implementation preserving the existing int16 saturation, shift, int8 saturation and optional ReLU semantics. The SIMD branches are unchanged. The patch also allows an existing scalar build to be retried with `python prepare_rapfi.py --isa scalar --jobs 6` without deleting the vendor checkout. For a typical x86-64 CPU with SSE4.1 support, `python prepare_rapfi.py --isa sse41 --jobs 6` is the recommended compatibility build; its binary is in `build-pf1-sse41/Release`. The Windows build and real teacher smoke test remain necessary.

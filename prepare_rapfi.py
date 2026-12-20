@@ -25,13 +25,13 @@ def main():
     p.add_argument('--src', type=pathlib.Path, default=HERE/'vendor'/'rapfi')
     p.add_argument('--jobs', type=int, default=4)
     p.add_argument('--isa', choices=('scalar','sse41','avx2','native'), default=None,
-                   help='CPU profile; default scalar, avx2 requires AVX2+FMA, native is opt-in')
+                   help='CPU profile; default sse41, scalar is portable fallback; avx2 requires AVX2+FMA')
     p.add_argument('--scalar', action='store_true', help='Alias for --isa scalar')
     p.add_argument('--generator', default=None)
     a = p.parse_args()
     if a.scalar and a.isa not in (None, 'scalar'):
         p.error('--scalar conflicts with --isa')
-    profile = a.isa or 'scalar'
+    profile = 'scalar' if a.scalar else (a.isa or 'sse41')
     src = a.src.resolve()
     if not (src/'.git').exists():
         src.parent.mkdir(parents=True, exist_ok=True)
@@ -40,10 +40,11 @@ def main():
     head = subprocess.check_output(['git','rev-parse','HEAD'], cwd=src, text=True).strip()
     if head != PIN:
         raise SystemExit(f'Expected {PIN}, got {head}; refusing to overwrite local checkout')
-    patch = HERE/'patches'/'rapfi-pf1.patch'
-    if subprocess.run(['git','apply','--reverse','--check',str(patch)], cwd=src, capture_output=True).returncode != 0:
-        run('git','apply','--check',patch,cwd=src)
-        run('git','apply',patch,cwd=src)
+    for name in ('rapfi-pf1.patch','rapfi-scalar-mix10.patch'):
+        patch = HERE/'patches'/name
+        if subprocess.run(['git','apply','--reverse','--check',str(patch)], cwd=src, capture_output=True).returncode != 0:
+            run('git','apply','--check',patch,cwd=src)
+            run('git','apply',patch,cwd=src)
     run('git','submodule','update','--init','--recursive','Networks',cwd=src)
     build = src/('build-pf1-'+profile)
     print('CPU profile:', profile, '| build directory:', build, flush=True)

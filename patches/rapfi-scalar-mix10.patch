@@ -1,0 +1,29 @@
+--- a/Rapfi/eval/mix10nnue.cpp
++++ b/Rapfi/eval/mix10nnue.cpp
+@@ -253,9 +253,23 @@
+                                                layerWeight.bias);
+ 
+     constexpr auto InstType = getInstTypeOfWidth(IT, 8 * OutSize);
+-    static_assert(InstType != simd::InstructionType::SCALAR,
+-                  "Failed to find a supported instruction set");
+-    simd::crelu<OutSize, Divisor, NoReLU, Alignment, InstType>(output, outputi32);
++    if constexpr (InstType == simd::InstructionType::SCALAR) {
++        // PentaFlux portable teacher build: match the native crelu sequence
++        // (saturate to int16, arithmetic shift, saturate to int8, optional ReLU).
++        static_assert(Divisor > 0 && (Divisor & (Divisor - 1)) == 0,
++                      "divisor must be a power of two");
++        for (int i = 0; i < OutSize; ++i) {
++            const int32_t v = std::clamp<int32_t>(outputi32[i], -32768, 32767);
++            const int64_t shifted = v < 0
++                ? (int64_t(v) - (Divisor - 1)) / Divisor
++                : int64_t(v) / Divisor;
++            output[i] = static_cast<int8_t>(
++                std::clamp<int64_t>(shifted, NoReLU ? -128 : 0, 127));
++        }
++    }
++    else {
++        simd::crelu<OutSize, Divisor, NoReLU, Alignment, InstType>(output, outputi32);
++    }
+ }
+ 
+ }  // namespace
