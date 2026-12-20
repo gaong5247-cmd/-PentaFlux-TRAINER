@@ -10,7 +10,7 @@ Prerequisites: Git, Python 3.10+, CMake, Visual Studio C++ build tools (or anoth
 python prepare_rapfi.py --jobs 6
 ```
 
-The script checks out upstream Rapfi at `1387d11312190ec66665d361ff07a7c70221b78a`, applies `patches/rapfi-pf1.patch`, updates its submodules, and builds it. Copy the preset config and the corresponding classical/NNUE evaluation weight files from the checked-out `vendor/rapfi/Networks` directory to the directory containing the executable, following Rapfi's README. The script prints the actual executable path (typically `vendor/rapfi/build-pf1/Release/pbrain-rapfi.exe` with MSVC). Use `--scalar` for older x86 CPUs if needed. Linux users may use the same Python commands, with the actual non-`.exe` binary path.
+The script checks out upstream Rapfi at `1387d11312190ec66665d361ff07a7c70221b78a`, applies `patches/rapfi-pf1.patch`, updates the pinned Networks submodule, builds it, and stages the preset config plus classical/NNUE evaluation weight files next to the executable. Existing differing runtime files are not overwritten. The script prints the actual executable path (typically `vendor/rapfi/build-pf1/Release/pbrain-rapfi.exe` with MSVC). Use `--scalar` for older x86 CPUs if needed. Linux users may use the same Python commands, with the actual non-`.exe` binary path.
 
 First smoke-test real generation:
 
@@ -30,7 +30,7 @@ Omit `--workers` to use Python's detected logical CPU count. Start with fewer wo
 
 `selfplay --pf-positions N --pf-output FILE` exports root samples directly in the native C++ `playOneGame` result path, with a strict position count instead of a fixed number of games. Each worker uses one search thread, a private hash, deterministic per-shard seed, fixed node budget and multiple candidate evaluations. Worker processes are independent so the teacher's global search engine is not shared. Each process generates as many **teacher-vs-teacher** games as required; no PentaFlux self-play is involved here. A position cap may cut the final game's export, so we intentionally do not label an incomplete game as a draw. Opening balancing and search overhead mean nodes/s is not directly comparable to positions/s.
 
-`generate.py` validates each temporary shard, then atomically renames it. Restart with identical arguments to reuse finished shards. Partial shards restart from scratch. Per-shard logs are retained. Manifest checks the binary and explicit config SHA-256 plus search settings; it does not fingerprint automatically discovered weight files. Keep the weights unchanged within a run. Changing worker count is safe. `--chunk` controls the restart granularity. Only 15x15/19x19 freestyle is supported.
+`generate.py` validates each temporary shard, then atomically renames it. Restart with identical arguments to reuse finished shards. Partial shards restart from scratch. Per-shard logs are retained. Manifest checks the binary, explicit config, sibling TOML/BIN/LZ4 assets and search settings. External weight paths in a custom config are not fingerprinted; keep those unchanged within a run. Changing worker count is safe. `--chunk` controls the restart granularity. Only 15x15/19x19 freestyle is supported.
 
 ## PF1 data format (text, v1)
 

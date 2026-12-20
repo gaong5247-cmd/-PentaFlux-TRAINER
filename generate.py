@@ -95,6 +95,7 @@ def main():
     cfg={k:getattr(a,k) for k in ('positions','nodes','multipv','hash_mb','chunk','size','seed')}
     cfg['teacher_sha256']=digest(a.rapfi)
     cfg['config_sha256']=digest(a.config) if a.config else None
+    cfg['runtime_assets']={x.name:digest(x) for x in sorted(a.rapfi.parent.iterdir()) if x.is_file() and (x.suffix in ('.toml','.bin','.lz4'))}
     manifest=a.out/'manifest.json'
     if manifest.exists():
         if json.loads(manifest.read_text())!=cfg: p.error('run parameters differ from manifest; use a new --out')

@@ -30,7 +30,7 @@ def main():
     if subprocess.run(['git','apply','--reverse','--check',str(patch)], cwd=src, capture_output=True).returncode != 0:
         run('git','apply','--check',patch,cwd=src)
         run('git','apply',patch,cwd=src)
-    run('git','submodule','update','--init','--recursive',cwd=src)
+    run('git','submodule','update','--init','--recursive','Networks',cwd=src)
     build = src/'build-pf1'
     cmd = ['cmake','-S',src/'Rapfi','-B',build,'-DCMAKE_BUILD_TYPE=Release','-DNO_COMMAND_MODULES=OFF']
     if a.generator: cmd += ['-G',a.generator]
@@ -40,7 +40,16 @@ def main():
     candidates = [p for p in build.rglob('pbrain-rapfi*') if p.is_file() and p.name in ('pbrain-rapfi','pbrain-rapfi.exe')]
     if not candidates: raise SystemExit('Cannot locate pbrain-rapfi executable')
     exe = sorted(candidates)[0]
+    networks = src/'Networks'
+    assets = [networks/'config-example'/'config.toml', *sorted((networks/'classical').glob('*.bin')), *sorted((networks/'mix9svq').glob('*.bin.lz4'))]
+    if len(assets) != 8 or not all(x.is_file() for x in assets):
+        raise SystemExit('Pinned network assets are missing; check Networks submodule')
+    for asset in assets:
+        target = exe.parent/asset.name
+        if not target.exists(): shutil.copy2(asset,target)
+        elif target.read_bytes() != asset.read_bytes():
+            raise SystemExit(f'Existing runtime asset differs: {target}. Move it aside before retrying or use it with an explicit config.')
     print('Teacher executable:',exe)
-    print('Copy the required config and evaluation weights from',src/'Networks','next to that executable, following upstream README. Then run generate.py.')
+    print('Pinned teacher configuration and weights are ready next to the executable.')
 
 if __name__ == '__main__': main()
