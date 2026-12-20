@@ -1,0 +1,344 @@
+--- a/Rapfi/command/selfplay.cpp
++++ b/Rapfi/command/selfplay.cpp
+@@ -44,6 +44,7 @@
+ #include <optional>
+ #include <random>
+ #include <stdexcept>
++#include "pf_datagen.h"
+ 
+ // A signal handler may only perform async-signal-safe operations, so
+ // termination requests are recorded here and honored by the selfplay loop
+@@ -307,6 +308,7 @@
+     size_t                        numGames;
+     size_t                        pfPositions = 0;
+     std::string                   pfOutput;
++    bool                          pfMixed = false, pfBinary = false, pfDedup = false;
+     size_t                        numThreads;
+     size_t                        hashSizeMb;
+     int                           boardSizeMin, boardSizeMax;
+@@ -445,6 +447,7 @@
+     // Selfplay loop
+     Value searchValue = VALUE_ZERO;
+     int   drawCnt     = 0;
++    bool pfMateSinglePV = false;
+ #ifdef POLICY_TRAINING
+     uint64_t rootSearchId = 0;
+ #endif
+@@ -458,6 +461,12 @@
+         // and finally enforce the configured hard limits.
+         int      step   = board.ply() - (int)gameEntry.initPosition.size();
+         uint64_t budget = budgetSampler.sample(budgetPrng, step);
++        if (cfg.pfMixed) {
++            const auto tier = PFData::tier(std::uniform_int_distribution<int>(0, 99)(budgetPrng),
++                                           budget, cfg.multipv);
++            budget = tier.nodes;
++            options.multiPV = pfMateSinglePV ? 1 : tier.pv;
++        }
+         if (cfg.searchBudget.unit == BudgetUnit::NODES) {
+             options.setTimeControl(0, 0);
+             options.maxNodes = budget;
+@@ -513,8 +522,10 @@
+         // Stop self-play game if win/loss is found
+         if (std::abs(searchValue) >= mate_in(cfg.matePly))
+             break;
+-        if (cfg.noMateMultiPV && std::abs(searchValue) >= VALUE_MATE_IN_MAX_PLY)
++        if (cfg.noMateMultiPV && std::abs(searchValue) >= VALUE_MATE_IN_MAX_PLY) {
+             options.multiPV = 1;
++            pfMateSinglePV = true;
++        }
+ 
+         // Stop self-play game if draw adjudication
+         if (cfg.drawCount && std::abs(searchValue) <= cfg.drawValue) {
+@@ -555,7 +566,10 @@
+          cxxopts::value<std::string>()->default_value("binpack_lz4"))             //
+         ("n,number", "Number of games to play", cxxopts::value<size_t>())         //
+         ("pf-positions", "Exact maximum number of training positions", cxxopts::value<size_t>()) //
+-        ("pf-output", "PentaFlux PF1 root-position output path", cxxopts::value<std::string>()) //
++        ("pf-output", "PentaFlux root-position output path", cxxopts::value<std::string>()) //
++        ("pf-mixed", "80/15/5 percent per-root budget tiers, x1/x4/x16 and PV1/PV2/max") //
++        ("pf-binary", "Write packed PFB1 records instead of text PF1") //
++        ("pf-dedup", "Suppress duplicate board hashes within this output shard") //
+         ("boardsize-min", "Minimal board size in [5,22]", cxxopts::value<int>())  //
+         ("boardsize-max", "Maximal board size in [5,22]", cxxopts::value<int>())  //
+         ("opening",
+@@ -708,6 +722,11 @@
+                 if (!cfg.pfPositions || cfg.pfOutput.empty())
+                     throw std::invalid_argument("invalid PentaFlux position limit/output");
+             }
++            cfg.pfMixed = args.count("pf-mixed");
++            cfg.pfBinary = args.count("pf-binary");
++            cfg.pfDedup = args.count("pf-dedup");
++            if ((cfg.pfMixed || cfg.pfBinary || cfg.pfDedup) && !cfg.pfPositions)
++                throw std::invalid_argument("PF generation flags require --pf-positions");
+             cfg.rule              = parseRule(args["rule"].as<std::string>());
+             if (cfg.pfPositions && cfg.rule != Rule::FREESTYLE)
+                 throw std::invalid_argument("PF1 supports freestyle only");
+@@ -879,6 +898,7 @@
+ 
+ #ifdef POLICY_TRAINING
+             if (args.count("policy-trace")) {
++                if (cfg.pfMixed) throw std::invalid_argument("pf-mixed is incompatible with policy tracing");
+                 if (!args.count("policy-model") || !args.count("policy-split-salt"))
+                     throw std::invalid_argument(
+                         "policy tracing requires --policy-model and --policy-split-salt");
+@@ -912,6 +932,17 @@
+             }
+ #endif
+ 
++            if (cfg.pfMixed && (cfg.searchBudget.legacy
++                || cfg.searchBudget.unit != BudgetUnit::NODES
++                || cfg.searchBudget.distribution != BudgetDistribution::FIXED
++                || cfg.searchBudget.decayFactor != 1.0
++                || cfg.searchBudget.value > cfg.searchBudget.max / 16
++                || cfg.multipvDecaySteps != 0 || cfg.multipv > 16))
++                throw std::invalid_argument("pf-mixed requires fixed node budget, no decay, MultiPV <= 16");
++            if (cfg.pfBinary && (cfg.boardSizeMin < 15 || cfg.boardSizeMax > 19
++                || cfg.boardSizeMin != cfg.boardSizeMax
++                || (cfg.boardSizeMin != 15 && cfg.boardSizeMin != 19) || cfg.multipv > 16))
++                throw std::invalid_argument("PFB1 requires board size 15 or 19 and MultiPV <= 16");
+             if (cfg.matePly < 1)
+                 throw std::invalid_argument("mate-ply must be at least 1");
+             if (cfg.matePly >= MAX_MOVES)
+@@ -937,10 +968,19 @@
+     SelfplayConfig              cfg = parseSelfplayArguments(argc, argv);
+     std::unique_ptr<DataWriter> dataWriter;
+     std::ofstream pfStream;
++    std::unique_ptr<PFData::AsyncWriter> pfWriter;
+     size_t pfWritten = 0;
++    size_t pfDuplicates = 0, pfPolicyRows = 0;
++    PFData::Seen pfSeen;
++    if (cfg.pfDedup) pfSeen.reserve(std::min(cfg.pfPositions, size_t(1000000)));
+     if (cfg.pfPositions) {
+-        pfStream.open(cfg.pfOutput, std::ios::out | std::ios::trunc);
+-        if (!pfStream) throw std::runtime_error("cannot open PF1 output");
++        pfStream.open(cfg.pfOutput, std::ios::out | std::ios::trunc | (cfg.pfBinary ? std::ios::binary : std::ios::openmode(0)));
++        if (!pfStream) throw std::runtime_error("cannot open PF output");
++        if (cfg.pfBinary) {
++            pfStream.write("PFB1", 4);
++            if (!pfStream) throw std::runtime_error("cannot write PFB1 header");
++            pfWriter = std::make_unique<PFData::AsyncWriter>(pfStream);
++        }
+     }
+ #ifdef POLICY_TRAINING
+     std::unique_ptr<PolicyTraceSession> policyTraceSession;
+@@ -1020,6 +1060,7 @@
+                 ERRORL("Terminated by signal " << signal << ", flushing dataset...");
+             Search::Engine.setNumThreads(0);
+             dataWriter.reset();
++            if (pfWriter) pfWriter->finish();
+             if (pfStream.is_open()) pfStream.close();
+             std::exit(requested && !cfg.pfPositions ? EXIT_SUCCESS : EXIT_FAILURE);
+         }
+@@ -1062,26 +1103,44 @@
+             auto history = gameEntry.initPosition;
+             const int size = gameEntry.boardsize;
+             auto index = [size](Pos p) { return p.y() * size + p.x(); };
++            uint64_t key = PFData::mix(uint64_t(size));
++            for (size_t j = 0; j < history.size(); ++j)
++                key ^= PFData::stone(index(history[j]), j & 1);
+             for (const auto &m : gameEntry.moveSequence) {
+                 if (pfWritten >= cfg.pfPositions) break;
+                 // Freestyle moves only (no pass coordinates).
+                 if (m.move.x() < 0 || m.move.x() >= size || m.move.y() < 0 || m.move.y() >= size)
+                     throw std::runtime_error("PF1 cannot encode non-board move");
+                 const auto *extra = extraPVs(m.payload);
+-                if (m.eval == VALUE_NONE) { history.push_back(m.move); continue; }
++                const uint64_t nextKey = key ^ PFData::stone(index(m.move), history.size() & 1);
++                if (m.eval == VALUE_NONE) { history.push_back(m.move); key = nextKey; continue; }
++                if (cfg.pfDedup && !pfSeen.insert(key).second) {
++                    ++pfDuplicates; history.push_back(m.move); key = nextKey; continue;
++                }
+                 size_t validExtra = 0;
+                 if (extra) for (const auto &pv : *extra) if (pv.eval != VALUE_NONE) ++validExtra;
+-                pfStream << "PF1 " << size << ' ' << history.size();
+-                for (Pos p : history) pfStream << ' ' << index(p);
+-                pfStream << ' ' << (1 + validExtra) << ' '
+-                         << index(m.move) << ' ' << int(m.eval);
+-                if (extra) for (const auto &pv : *extra) if (pv.eval != VALUE_NONE)
+-                    pfStream << ' ' << index(pv.move) << ' ' << int(pv.eval);
+-                pfStream << '\n';
++                if (cfg.pfBinary) {
++                    PFData::Record record(size, static_cast<unsigned>(history.size()), 1 + validExtra);
++                    for (Pos p : history) record.u16(index(p));
++                    record.pair(index(m.move), int(m.eval));
++                    if (extra) for (const auto &pv : *extra) if (pv.eval != VALUE_NONE)
++                        record.pair(index(pv.move), int(pv.eval));
++                    record.write(*pfWriter);
++                } else {
++                    pfStream << "PF1 " << size << ' ' << history.size();
++                    for (Pos p : history) pfStream << ' ' << index(p);
++                    pfStream << ' ' << (1 + validExtra) << ' '
++                             << index(m.move) << ' ' << int(m.eval);
++                    if (extra) for (const auto &pv : *extra) if (pv.eval != VALUE_NONE)
++                        pfStream << ' ' << index(pv.move) << ' ' << int(pv.eval);
++                    pfStream << '\n';
++                }
+                 history.push_back(m.move);
++                key = nextKey;
+                 ++pfWritten;
++                pfPolicyRows += validExtra != 0;
+             }
+-            if (!pfStream) throw std::runtime_error("PF1 write failed");
++            if (!cfg.pfBinary && !pfStream) throw std::runtime_error("PF1 write failed");
+         }
+ 
+         // Print out generation progress over time
+@@ -1091,6 +1150,8 @@
+             MESSAGEL("Played " << i << " of " << cfg.numGames
+                                << " games, average ply = " << totalGamePly / i
+                                << ", game/min = " << i / ((now() - startTime) / 60000.0));
++            if (cfg.pfPositions) MESSAGEL("PF progress " << pfWritten << " policy " << pfPolicyRows
++                                          << " duplicate " << pfDuplicates);
+             lastTime = now();
+         }
+     }
+@@ -1116,10 +1177,12 @@
+ 
+     dataWriter.reset();
+     if (cfg.pfPositions) {
++        if (pfWriter) pfWriter->finish();
+         pfStream.close();
+         if (!pfStream || pfWritten != cfg.pfPositions)
+             throw std::runtime_error("PF1 output incomplete");
+-        MESSAGEL("PF1 completed: " << pfWritten << " positions.");
++        MESSAGEL("PF completed: " << pfWritten << " positions, policy " << pfPolicyRows
++                 << ", duplicate " << pfDuplicates);
+     } else {
+         MESSAGEL("Completed playing " << cfg.numGames << " games.");
+     }
+--- /dev/null
++++ b/Rapfi/command/pf_datagen.h
+@@ -0,0 +1,133 @@
++#pragma once
++// Small portable PentaFlux data generation helpers. GPL-3.0-or-later.
++#include <array>
++#include <cstdint>
++#include <cstddef>
++#include <ostream>
++#include <condition_variable>
++#include <deque>
++#include <exception>
++#include <mutex>
++#include <thread>
++#include <vector>
++#include <stdexcept>
++#include <unordered_set>
++namespace PFData {
++struct Tier { uint64_t nodes; int pv; };
++inline Tier tier(int roll, uint64_t base, int maxPV) {
++    if (roll < 80) return {base, 1};
++    if (roll < 95) return {base * 4, maxPV < 2 ? maxPV : 2};
++    return {base * 16, maxPV};
++}
++inline uint64_t mix(uint64_t x) {
++    x += 0x9e3779b97f4a7c15ULL;
++    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
++    x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
++    return x ^ (x >> 31);
++}
++inline uint64_t stone(int move, unsigned color) {
++    return mix(1024 + 2 * unsigned(move) + color);
++}
++using Seen = std::unordered_set<uint64_t>;
++// One producer per Rapfi process, one disk writer. At most two
++// queued 64 KiB blocks plus producer and consumer buffers are retained.
++class AsyncWriter {
++    std::ostream& out;
++    std::vector<char> staging;
++    std::deque<std::vector<char>> pending;
++    std::mutex mutex;
++    std::condition_variable cv;
++    bool closing = false, failed = false;
++    std::thread worker;
++    static constexpr size_t BLOCK = 65536;
++    void run() noexcept {
++        try {
++            for (;;) {
++                std::vector<char> block;
++                {
++                    std::unique_lock<std::mutex> lock(mutex);
++                    cv.wait(lock, [&]{ return closing || !pending.empty(); });
++                    if (pending.empty()) break;
++                    block = std::move(pending.front());
++                    pending.pop_front();
++                    cv.notify_all();
++                }
++                out.write(block.data(), static_cast<std::streamsize>(block.size()));
++                if (!out) throw std::runtime_error("PFB1 disk write failed");
++            }
++        } catch (...) {
++            std::lock_guard<std::mutex> lock(mutex);
++            failed = closing = true;
++            cv.notify_all();
++        }
++    }
++    void enqueue() {
++        if (staging.empty()) return;
++        std::unique_lock<std::mutex> lock(mutex);
++        cv.wait(lock, [&]{ return failed || pending.size() < 2; });
++        if (failed) throw std::runtime_error("PFB1 disk writer failed");
++        pending.emplace_back(std::move(staging));
++        staging.clear();
++        cv.notify_all();
++        staging.reserve(BLOCK + 1024);
++    }
++public:
++    explicit AsyncWriter(std::ostream& stream) : out(stream) {
++        staging.reserve(BLOCK + 1024);
++        worker = std::thread([this]{ run(); });
++    }
++    ~AsyncWriter() { try { finish(); } catch (...) {} }
++    void append(const char* data, size_t bytes) {
++        staging.insert(staging.end(), data, data + bytes);
++        if (staging.size() >= BLOCK) enqueue();
++    }
++    void finish() {
++        if (!worker.joinable()) return;
++        std::exception_ptr err;
++        try { enqueue(); } catch (...) { err = std::current_exception(); }
++        {
++            std::lock_guard<std::mutex> lock(mutex);
++            closing = true;
++            cv.notify_all();
++        }
++        worker.join();
++        if (err) std::rethrow_exception(err);
++        if (failed) throw std::runtime_error("PFB1 disk writer failed");
++    }
++};
++// One PFB1 record: size:u8, ply:u16, n:u8, history:u16[ply],
++// then n (move:u16, score:i16) pairs, all little endian.
++// A single buffered write avoids per-field formatting/stream calls.
++class Record {
++    std::array<char, 4 + 2 * 361 + 4 * 16> bytes{};
++    size_t used = 0, expected = 0;
++    void u8(unsigned n) {
++        if (used == bytes.size() || n > 255) throw std::runtime_error("PFB1 record overflow");
++        bytes[used++] = static_cast<char>(n);
++    }
++public:
++    Record(unsigned size, unsigned ply, size_t count) {
++        if ((size != 15 && size != 19) || ply >= size * size || count < 1 || count > 16)
++            throw std::runtime_error("invalid PFB1 record");
++        expected = 4 + 2 * ply + 4 * count;
++        u8(size); u16(ply); u8(static_cast<unsigned>(count));
++    }
++    void u16(unsigned n) {
++        if (n > 65535) throw std::runtime_error("PFB1 u16 overflow");
++        u8(n & 255); u8(n >> 8);
++    }
++    void pair(unsigned move, int score) {
++        if (score < -32768 || score > 32767 || score == -30002)
++            throw std::runtime_error("invalid PFB1 score");
++        u16(move); u16(static_cast<uint16_t>(score));
++    }
++    void write(AsyncWriter& out) const {
++        if (used != expected) throw std::runtime_error("PFB1 record length mismatch");
++        out.append(bytes.data(), used);
++    }
++    void write(std::ostream& out) const {
++        if (used != expected) throw std::runtime_error("PFB1 record length mismatch");
++        out.write(bytes.data(), static_cast<std::streamsize>(used));
++    }
++};
++}

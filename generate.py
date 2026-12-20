@@ -4,6 +4,8 @@ import concurrent.futures as cf
 import hashlib
 import json
 import os
+import re
+import struct
 from pathlib import Path
 import subprocess
 import time
@@ -37,6 +39,66 @@ def validate(path, expected=None, size_expected=None):
     return count
 
 
+PFB_MAGIC = b'PFB1'
+PFB_HEADER = struct.Struct('<BHB')
+
+def validate_packed(path, expected=None, size_expected=None):
+    """Validate complete binary records; never publish a truncated shard."""
+    count = 0
+    with open(path, 'rb') as f:
+        if f.read(4) != PFB_MAGIC:
+            raise ValueError(f'{path}: invalid PFB1 header')
+        while True:
+            header = f.read(PFB_HEADER.size)
+            if not header:
+                break
+            count += 1
+            try:
+                require(len(header) == PFB_HEADER.size)
+                size, ply, n = PFB_HEADER.unpack(header)
+                require(size in (15,19) and (size_expected is None or size == size_expected))
+                require(0 <= ply < size*size and 1 <= n <= 16)
+                data = f.read(2*ply+4*n)
+                require(len(data) == 2*ply+4*n)
+                history = struct.unpack_from(f'<{ply}H', data)
+                occupied = set(history)
+                require(len(occupied) == ply and all(m < size*size for m in history))
+                pairs = tuple(struct.iter_unpack('<Hh', data[2*ply:]))
+                moves = [m for m, _ in pairs]
+                require(len(set(moves)) == n and all(m < size*size and m not in occupied for m in moves))
+                require(all(v != -30002 for _, v in pairs))
+            except (ValueError, struct.error) as e:
+                raise ValueError(f'{path}: invalid PFB1 record {count}') from e
+    if expected is not None and count != expected:
+        raise ValueError(f'{path}: expected {expected}, got {count}')
+    return count
+
+
+def packed(a):
+    return getattr(a, 'format', 'text') == 'packed'
+
+
+def shard_path(a, index):
+    return a.out / f"shard-{index:06}.{'pfb' if packed(a) else 'pf1'}"
+
+
+def validate_output(a, path, count):
+    return (validate_packed if packed(a) else validate)(path, count, a.size)
+
+
+def read_progress(log):
+    # Native periodic progress is cumulative per shard. The tail read is
+    # bounded regardless of how many millions of rows have been generated.
+    try:
+        with open(log, 'rb') as f:
+            f.seek(0, os.SEEK_END)
+            f.seek(max(0, f.tell()-8192))
+            matches = re.findall(rb'PF progress (\d+) policy (\d+) duplicate (\d+)', f.read())
+        return int(matches[-1][0]) if matches else 0
+    except OSError:
+        return 0
+
+
 def digest(path):
     h = hashlib.sha256()
     with open(path,'rb') as f:
@@ -64,6 +126,9 @@ def run_teacher(a, index, count, tmp, log):
            '--seed',str(seed),'--no-search-message','--report-interval','10000',
            '--min-move',str(a.opening_min),'--max-move',str(a.opening_max),
            '--balance1-node',str(a.opening_balance1),'--balance2-node',str(a.opening_balance2)]
+    if getattr(a, 'mode', 'fixed') == 'mixed': cmd += ['--pf-mixed']
+    if packed(a): cmd += ['--pf-binary']
+    if getattr(a, 'dedup', False): cmd += ['--pf-dedup']
     if a.config: cmd += ['--config',str(a.config)]
     with open(log,'wb') as f:
         result = subprocess.run(cmd, cwd=a.rapfi.parent, stdout=f, stderr=subprocess.STDOUT)
@@ -73,7 +138,7 @@ def run_teacher(a, index, count, tmp, log):
             tail=f.read().decode('utf-8', errors='replace').strip()
         raise RuntimeError(f'worker {index} exited {describe_exit(result.returncode)}\nLog: {log}\n{tail}')
     try:
-        validate(tmp, count, a.size)
+        validate_output(a, tmp, count)
     except (OSError, ValueError) as e:
         raise RuntimeError(f'invalid teacher output: {e}; see {log}') from e
 
@@ -88,9 +153,9 @@ def preflight(a):
 
 
 def work(a, index, count):
-    final = a.out / f'shard-{index:06}.pf1'
+    final = shard_path(a, index)
     if final.exists():
-        validate(final, count, a.size)
+        validate_output(a, final, count)
         return count, True
     tmp = final.with_suffix('.partial')
     run_teacher(a, index, count, tmp, final.with_suffix('.log'))
@@ -105,10 +170,13 @@ def main():
     p.add_argument('--out',required=True,type=Path)
     p.add_argument('--positions',type=int,default=100000)
     p.add_argument('--workers',type=int,default=max(1,os.cpu_count() or 1))
-    p.add_argument('--nodes',type=int,default=2000)
+    p.add_argument('--mode', choices=('fixed','mixed'), default='fixed')
+    p.add_argument('--format', choices=('text','packed'), default=None)
+    p.add_argument('--dedup', action=argparse.BooleanOptionalAction, default=None)
+    p.add_argument('--nodes',type=int,default=None,help='Fixed budget, or base budget for mixed x1/x4/x16 tiers')
     p.add_argument('--multipv',type=int,default=4)
     p.add_argument('--hash-mb',type=int,default=32)
-    p.add_argument('--chunk',type=int,default=2048)
+    p.add_argument('--chunk',type=int,default=None)
     p.add_argument('--size',type=int,choices=(15,19),default=15)
     p.add_argument('--seed',type=int,default=42)
     p.add_argument('--opening-min',type=int,default=2)
@@ -118,6 +186,14 @@ def main():
     p.add_argument('--progress-interval',type=float,default=5.0)
     p.add_argument('--no-preflight',action='store_true',help='Skip the single-worker compatibility probe')
     a=p.parse_args()
+    mixed = a.mode == 'mixed'
+    if a.nodes is None: a.nodes = 128 if mixed else 2000
+    if a.chunk is None: a.chunk = 32768 if mixed else 2048
+    if a.format is None: a.format = 'packed' if mixed else 'text'
+    if a.dedup is None: a.dedup = mixed
+    if mixed and a.nodes > ((1<<53)-1)//16: p.error('mixed node budget too large')
+    if mixed:
+        print(f'Mixed tiers: 80% {a.nodes} nodes/PV1, 15% {4*a.nodes} nodes/PV{min(2,a.multipv)}, 5% {16*a.nodes} nodes/PV{a.multipv}', flush=True)
     for k in ('positions','workers','nodes','multipv','hash_mb','chunk'):
         if getattr(a,k)<1: p.error(k+' must be positive')
     if a.multipv>16: p.error('multipv must be at most 16')
@@ -131,6 +207,9 @@ def main():
         if not a.config.is_file(): p.error('config not found')
     a.out.mkdir(parents=True,exist_ok=True)
     cfg={k:getattr(a,k) for k in ('positions','nodes','multipv','hash_mb','chunk','size','seed','opening_min','opening_max','opening_balance1','opening_balance2')}
+    # Do not change legacy manifests when using legacy options.
+    if mixed or packed(a) or a.dedup:
+        cfg.update(mode=a.mode, format=a.format, dedup=a.dedup, datagen_version=1)
     cfg['teacher_sha256']=digest(a.rapfi)
     cfg['config_sha256']=digest(a.config) if a.config else None
     cfg['runtime_assets']={x.name:digest(x) for x in sorted(a.rapfi.parent.iterdir()) if x.is_file() and (x.suffix in ('.toml','.bin','.lz4'))}
@@ -138,14 +217,15 @@ def main():
     if manifest.exists():
         if json.loads(manifest.read_text())!=cfg: p.error('run parameters differ from manifest; use a new --out')
     else:
-        if list(a.out.glob('shard-*.pf1')): p.error('existing shards without manifest')
+        if list(a.out.glob('shard-*.pf1')) or list(a.out.glob('shard-*.pfb')): p.error('existing shards without manifest')
         manifest.write_text(json.dumps(cfg,indent=2)+'\n')
-    if not a.no_preflight and not all((a.out/f'shard-{i:06}.pf1').exists() for i in range((a.positions+a.chunk-1)//a.chunk)):
+    if not a.no_preflight and not all(shard_path(a,i).exists() for i in range((a.positions+a.chunk-1)//a.chunk)):
         try:
             preflight(a)
         except RuntimeError as e:
             p.exit(1, f'Preflight FAILED: {e}\n')
     jobs=[(i,min(a.chunk,a.positions-start)) for i,start in enumerate(range(0,a.positions,a.chunk))]
+    tag='PFB1' if packed(a) else 'PF1'
     done=0; new=0; started=time.monotonic(); pending=iter(jobs)
     with cf.ThreadPoolExecutor(max_workers=a.workers) as pool:
         active={}
@@ -158,20 +238,23 @@ def main():
             if not finished:
                 provisional=0
                 for i,n in active.values():
-                    partial=a.out/f'shard-{i:06}.partial'
+                    partial=shard_path(a,i).with_suffix('.partial')
+                    if packed(a):
+                        provisional += min(n, read_progress(shard_path(a,i).with_suffix('.log')))
+                        continue
                     try:
                         with open(partial,'rb') as f:
                             provisional+=min(n,sum(block.count(b'\n') for block in iter(lambda:f.read(1<<20),b'')))
                     except OSError:
                         pass  # Worker startup, shard rename, or transient Windows file lock.
                 elapsed=max(time.monotonic()-started,0.001)
-                print(f'PF1 {done:,}/{a.positions:,} validated | ~{provisional:,} in flight | {(new+provisional)/elapsed:,.1f} provisional pos/s | {len(active)} active',flush=True)
+                print(f'{tag} {done:,}/{a.positions:,} validated | ~{provisional:,} in flight | {(new+provisional)/elapsed:,.1f} provisional pos/s | {len(active)} active',flush=True)
                 continue
             for f in finished:
                 active.pop(f); n,resumed=f.result(); done+=n
                 if not resumed: new+=n
                 elapsed=max(time.monotonic()-started,0.001)
-                print(f'PF1 {done:,}/{a.positions:,} positions | {new/elapsed:,.1f} new pos/s | active {len(active)}',flush=True)
+                print(f'{tag} {done:,}/{a.positions:,} positions | {new/elapsed:,.1f} new pos/s | active {len(active)}',flush=True)
                 next_job()
     print(f'Completed {done:,} validated positions in {a.out}')
 

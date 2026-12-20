@@ -1,12 +1,13 @@
 import pathlib
 import subprocess
+import struct
 import sys
 import tempfile
 import unittest
 from unittest.mock import patch
 from types import SimpleNamespace
 sys.path.insert(0,str(pathlib.Path(__file__).resolve().parents[1]))
-from generate import validate,work,preflight,describe_exit
+from generate import validate,validate_packed,work,preflight,describe_exit,read_progress
 from prepare_rapfi import isa_flags
 
 class TestPF1(unittest.TestCase):
@@ -30,6 +31,36 @@ class TestPF1(unittest.TestCase):
             with patch('generate.subprocess.run',return_value=subprocess.CompletedProcess([],1)):
                 with self.assertRaises(RuntimeError):work(a,1,3)
                 self.assertFalse((d/'shard-000001.pf1').exists())
+    def test_packed_validation_and_resume(self):
+        record=struct.pack('<BHBHHHhHh',15,2,2,112,113,114,100,111,-50)
+        with tempfile.TemporaryDirectory() as d:
+            d=pathlib.Path(d);path=d/'test.pfb'
+            path.write_bytes(b'PFB1'+record)
+            self.assertEqual(validate_packed(path,1,15),1)
+            for data in (b'BAD!', b'PFB1'+record[:-1],
+                         b'PFB1'+struct.pack('<BHBHHHh',15,2,1,112,112,114,100),
+                         b'PFB1'+struct.pack('<BHBHh',15,0,1,114,-30002)):
+                path.write_bytes(data)
+                with self.assertRaises(ValueError):validate_packed(path,1,15)
+            a=SimpleNamespace(out=d,rapfi=d/'rapfi',config=None,seed=42,size=15,
+                hash_mb=32,multipv=4,nodes=128,opening_min=2,opening_max=10,
+                opening_balance1=0,opening_balance2=0,mode='mixed',format='packed',dedup=True)
+            def fake(cmd,**kwargs):
+                for flag in ('--pf-mixed','--pf-binary','--pf-dedup'):
+                    self.assertIn(flag,cmd)
+                file=pathlib.Path(cmd[cmd.index('--pf-output')+1])
+                n=int(cmd[cmd.index('--pf-positions')+1])
+                file.write_bytes(b'PFB1'+record*n)
+                kwargs['stdout'].write(b'PF progress 2 policy 2 duplicate 0\n')
+                return subprocess.CompletedProcess(cmd,0)
+            with patch('generate.subprocess.run',side_effect=fake) as proc:
+                self.assertEqual(work(a,0,3),(3,False))
+                self.assertEqual(work(a,0,3),(3,True))
+                self.assertEqual(proc.call_count,1)
+            self.assertEqual(read_progress(d/'shard-000000.log'),2)
+            path=d/'shard-000000.pfb'
+            path.write_bytes(path.read_bytes()[:-1])
+            with self.assertRaises(ValueError):work(a,0,3)
     def test_isa_flags(self):
         self.assertIn('-DUSE_AVX512=OFF',isa_flags('avx2'))
         self.assertIn('-DUSE_VNNI=OFF',isa_flags('avx2'))

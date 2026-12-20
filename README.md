@@ -2,6 +2,54 @@
 
 CPU-only teacher-data generation for [PentaFlux](https://github.com/gaong5247-cmd/-PentaFlux). Our evaluator is independent of Rapfi's NNUE; Rapfi is only the teacher. This repository contains a small GPL-compatible source patch, not a repackaged Rapfi binary.
 
+## GENSFEN-style large runs
+
+The new opt-in `--mode mixed` uses a native Rapfi per-root random schedule:
+80% base nodes/PV1, 15% 4x base nodes/PV2 (bounded by requested maximum),
+5% 16x base nodes/requested maximum PV. These are probabilities before
+filtering; forced moves, early termination and invalid labels can change the
+observed proportions. Default base 128, max PV 4. This is a proposal to
+trade some teacher label depth for more diverse rows; no Elo or speed
+improvement is guaranteed. Compare with fixed-budget teacher data.
+
+Mixed mode defaults to packed PFB1 output, 32,768-position shards and
+shard-local board-hash deduplication (same colored stones regardless of
+move order; no symmetry/global dedup). Native workers keep their engines
+alive for the entire shard; the packed writer batches 64 KiB blocks on a
+bounded background disk thread. Completed shards are validated and
+atomically published, and resume skips them; uncompleted shards restart.
+In-progress counts are provisional and read from worker reports.
+
+Update/build both repositories before reading PFB1. On a working x86-64
+CPU with SSE4.1 (scalar remains the safe fallback):
+
+```powershell
+git pull
+python prepare_rapfi.py --isa sse41 --jobs 6
+.\generate.bat --rapfi "vendor\rapfi\build-pf1-sse41\Release\pbrain-rapfi.exe" --out runs/gensfen_smoke --mode mixed --positions 12000 --workers 6 --chunk 2000
+```
+
+After the smoke test, use a distinct run directory for a large dataset:
+
+```powershell
+.\generate.bat --rapfi "vendor\rapfi\build-pf1-sse41\Release\pbrain-rapfi.exe" --out runs/gensfen_10m --mode mixed --positions 10000000 --workers 6 --nodes 128 --multipv 4 --hash-mb 32 --chunk 32768
+```
+
+Resume by repeating the exact command; worker count may be changed.
+`--mode fixed` keeps the old fixed budget defaults; `--format text` emits
+PF1, `--format packed` emits PFB1, and `--no-dedup` turns off shard-local
+dedup. PFB1 stores the same PF1 move history (u16) and candidates (u16 move,
+i16 score) with a little-endian record header (u8 size, u16 ply, u8 count).
+No outcome or unsearched candidate is fabricated. For 15/19 boards this
+typically reduces bytes and formatting work; actual size depends on ply
+and candidate count. PFB1 is native to PentaFlux v0.8.3+, not Stockfish bin.
+
+The patch is checked against the pinned Rapfi source. Full teacher
+compilation and a real search smoke test with installed weights are still
+required on the target system. Non-PV search-tree harvesting is not part
+of this release; it needs a separate leaf-label quality experiment.
+
+
 ## Windows quick start
 
 Prerequisites: Git, Python 3.10+, CMake, Visual Studio C++ build tools (or another C++17 compiler). Run from this checkout in PowerShell or Developer Command Prompt:
@@ -41,7 +89,7 @@ PF1 <size> <ply> <history moves...> <number of candidates> <move score>...
 PF1 15 2 112 113 2 114 100 111 50
 ```
 
-Moves are zero-based `y*size+x`, alternating black then white. Candidate 0 is the teacher best move. Scores are native signed Rapfi scores from the side to move; they are not calibrated WDL probabilities. Unavailable scores are omitted. No forced-draw WDL labels are used. Text is intentionally inspectable for v0.1; packed binary and end-result targets are later work. The independent engine accepts the PF1 shard directory directly.
+Moves are zero-based `y*size+x`, alternating black then white. Candidate 0 is the teacher best move. Scores are native signed Rapfi scores from the side to move; they are not calibrated WDL probabilities. Unavailable scores are omitted. No forced-draw WDL labels are used. Text remains inspectable; PFB1 is its packed alternative. End-result targets are not part of PF1/PFB1. The independent engine accepts the PF1 shard directory directly.
 
 ## Tests
 

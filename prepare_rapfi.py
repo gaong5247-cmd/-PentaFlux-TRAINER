@@ -40,11 +40,23 @@ def main():
     head = subprocess.check_output(['git','rev-parse','HEAD'], cwd=src, text=True).strip()
     if head != PIN:
         raise SystemExit(f'Expected {PIN}, got {head}; refusing to overwrite local checkout')
-    for name in ('rapfi-pf1.patch','rapfi-scalar-mix10.patch'):
+    def applied(name):
         patch = HERE/'patches'/name
-        if subprocess.run(['git','apply','--reverse','--check',str(patch)], cwd=src, capture_output=True).returncode != 0:
+        return subprocess.run(['git','apply','--reverse','--check',str(patch)],
+                              cwd=src, capture_output=True).returncode == 0
+
+    def apply(name):
+        patch = HERE/'patches'/name
+        if not applied(name):
             run('git','apply','--check',patch,cwd=src)
             run('git','apply',patch,cwd=src)
+
+    # The extension touches lines introduced by the first patch. Check it
+    # first so previously upgraded checkouts do not reapply the old patch.
+    if not applied('rapfi-gensfen.patch'):
+        apply('rapfi-pf1.patch')
+        apply('rapfi-gensfen.patch')
+    apply('rapfi-scalar-mix10.patch')
     run('git','submodule','update','--init','--recursive','Networks',cwd=src)
     build = src/('build-pf1-'+profile)
     print('CPU profile:', profile, '| build directory:', build, flush=True)
