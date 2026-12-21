@@ -7,7 +7,7 @@ import unittest
 from unittest.mock import patch
 from types import SimpleNamespace
 sys.path.insert(0,str(pathlib.Path(__file__).resolve().parents[1]))
-from generate import validate,validate_packed,work,preflight,describe_exit,read_progress
+from generate import validate_shard_set,validate,validate_packed,work,preflight,describe_exit,read_progress
 from prepare_rapfi import isa_flags
 
 class TestPF1(unittest.TestCase):
@@ -18,6 +18,19 @@ class TestPF1(unittest.TestCase):
             with self.assertRaises(ValueError):validate(p,2,15)
             p.write_text('PF1 15 2 112 112 1 114 100\n')
             with self.assertRaises(ValueError):validate(p)
+    def test_unexpected_shards(self):
+        with tempfile.TemporaryDirectory() as d:
+            out=pathlib.Path(d)
+            a=SimpleNamespace(out=out,format='packed')
+            jobs=[(0,3),(1,1)]
+            (out/'shard-000000.pfb').touch()
+            (out/'shard-000001.partial').touch()
+            validate_shard_set(a,jobs)
+            for extra in ('shard-000002.pfb','shard-000000.pf1','unrelated.pf1'):
+                p=out/extra; p.touch()
+                with self.assertRaisesRegex(ValueError,'unexpected training shards'):
+                    validate_shard_set(a,jobs)
+                p.unlink()
     def test_worker_resume_and_failure(self):
         with tempfile.TemporaryDirectory() as d:
             d=pathlib.Path(d)

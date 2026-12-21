@@ -36,6 +36,9 @@ After the smoke test, use a distinct run directory for a large dataset:
 ```
 
 Resume by repeating the exact command; worker count may be changed.
+Unexpected .pf1/.pfb files outside the manifest's planned shard names are
+rejected before generation, preventing accidental mixed/duplicate data in a
+training directory. Move unrelated shards elsewhere before resuming.
 `--mode fixed` keeps the old fixed budget defaults; `--format text` emits
 PF1, `--format packed` emits PFB1, and `--no-dedup` turns off shard-local
 dedup. PFB1 stores the same PF1 move history (u16) and candidates (u16 move,

@@ -82,6 +82,19 @@ def shard_path(a, index):
     return a.out / f"shard-{index:06}.{'pfb' if packed(a) else 'pf1'}"
 
 
+def validate_shard_set(a, jobs):
+    """Prevent unrelated shards from being silently consumed by the engine."""
+    expected = {shard_path(a, index).name for index, _ in jobs}
+    actual = {p.name for p in a.out.iterdir()
+              if p.is_file() and p.suffix in ('.pf1', '.pfb')}
+    extra = sorted(actual - expected)
+    if extra:
+        raise ValueError(f'unexpected training shards in {a.out}: '
+                         f'{", ".join(extra[:5])}'
+                         + (f' (+{len(extra)-5} more)' if len(extra)>5 else '')
+                         + '; move them elsewhere or use a fresh --out')
+
+
 def validate_output(a, path, count):
     return (validate_packed if packed(a) else validate)(path, count, a.size)
 
@@ -219,12 +232,16 @@ def main():
     else:
         if list(a.out.glob('shard-*.pf1')) or list(a.out.glob('shard-*.pfb')): p.error('existing shards without manifest')
         manifest.write_text(json.dumps(cfg,indent=2)+'\n')
-    if not a.no_preflight and not all(shard_path(a,i).exists() for i in range((a.positions+a.chunk-1)//a.chunk)):
+    jobs=[(i,min(a.chunk,a.positions-start)) for i,start in enumerate(range(0,a.positions,a.chunk))]
+    try:
+        validate_shard_set(a, jobs)
+    except ValueError as e:
+        p.error(str(e))
+    if not a.no_preflight and not all(shard_path(a,i).exists() for i,_ in jobs):
         try:
             preflight(a)
         except RuntimeError as e:
             p.exit(1, f'Preflight FAILED: {e}\n')
-    jobs=[(i,min(a.chunk,a.positions-start)) for i,start in enumerate(range(0,a.positions,a.chunk))]
     tag='PFB1' if packed(a) else 'PF1'
     done=0; new=0; started=time.monotonic(); pending=iter(jobs)
     with cf.ThreadPoolExecutor(max_workers=a.workers) as pool:
@@ -256,6 +273,7 @@ def main():
                 elapsed=max(time.monotonic()-started,0.001)
                 print(f'{tag} {done:,}/{a.positions:,} positions | {new/elapsed:,.1f} new pos/s | active {len(active)}',flush=True)
                 next_job()
+    validate_shard_set(a, jobs)
     print(f'Completed {done:,} validated positions in {a.out}')
 
 if __name__=='__main__':
